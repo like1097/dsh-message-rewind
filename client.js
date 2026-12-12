@@ -250,8 +250,10 @@ window.__ModuleLoader__.load({
      * rows would vanish too. Identity is the only session-safe key, and the inner
      * event objects are exactly what the assembler hands to `match`.
      *
-     * Returning `exclusive` removes the event from every other Definition of the
-     * target and from the fallback, so it produces no Chat node at all.
+     * Returning `exclusive` skips every other Definition's *acceptance* on this
+     * target and skips the target's fallback, so no Chat node is produced. Other
+     * Definitions still run their own `match` first — exclusivity only decides who
+     * gets accepted — so a match here stays cheap and side-effect free.
      */
     const maskDefinition = {
       kind: 'message-rewind-mask',
@@ -328,17 +330,19 @@ window.__ModuleLoader__.load({
       if (source === undefined || typeof source.getSnapshot !== 'function') return false;
       const snapshot = source.getSnapshot();
       const entries = snapshot !== undefined && Array.isArray(snapshot.entries) ? snapshot.entries : [];
-      const events = new WeakSet();
-      let count = 0;
+      const collected = [];
       for (const entry of entries) {
         const event = eventOf(entry);
         if (event === undefined || event.seq < mask.from || event.seq > mask.to) continue;
-        events.add(event);
-        count += 1;
+        collected.push(event);
       }
-      if (mask.count === count) return false;
+      // Every covered object must still be the one the mask holds: a replace or a
+      // resync keeps the count and often both ends while swapping interior events.
+      if (mask.count === collected.length && collected.every((event) => mask.events.has(event))) return false;
+      const events = new WeakSet();
+      for (const event of collected) events.add(event);
       mask.events = events;
-      mask.count = count;
+      mask.count = collected.length;
       return true;
     }
 
@@ -346,11 +350,19 @@ window.__ModuleLoader__.load({
      * Register one mask for a rewound range, subscribe it to window changes, and
      * force the rebuild that hides the rows.
      */
-    function addMask(ctx, sessionId, from, to, id) {
-      const key = id === undefined ? sessionId + ':' + from + ':' + to : id;
-      if (masks.some((mask) => mask.id === key)) return;
+    /**
+     * Create one mask for a rewound range, subscribe it to window changes, and
+     * report whether it was new.
+     *
+     * Masks are keyed by (session, marker): fork seeds keep the same message ids, so
+     * a marker inherited by another session must neither hide this one's rows nor be
+     * skipped as a duplicate.
+     */
+    function createMask(ctx, sessionId, from, to, markerId) {
+      const key = sessionId + ':' + markerId;
+      if (masks.some((mask) => mask.key === key)) return false;
       const binding = ctx.sessions.binding(sessionId);
-      const mask = { id: key, sessionId, from, to, events: new WeakSet(), count: -1, stop: undefined };
+      const mask = { key, id: markerId, sessionId, from, to, events: new WeakSet(), count: -1, stop: undefined };
       masks.push(mask);
       refreshMask(mask, binding);
       const source = binding === undefined ? undefined : binding.eventSource;
@@ -359,15 +371,22 @@ window.__ModuleLoader__.load({
           if (refreshMask(mask, binding)) reinstallMask(ctx);
         });
       }
-      reinstallMask(ctx);
+      return true;
+    }
+
+    /** Add one mask for a rewind this page just performed, then rebuild once. */
+    function addMask(ctx, sessionId, from, to, markerId) {
+      const id = markerId === undefined ? 'live:' + from + ':' + to : markerId;
+      if (createMask(ctx, sessionId, from, to, id)) reinstallMask(ctx);
     }
 
     /**
      * Rebuild this session's masks from the durable markers in its own window.
      *
      * A mask lives in page memory, so a reload would otherwise bring every rewound
-     * row back. Each replacement carries `message-rewind:<from>:<to>:<ts>` in its
-     * message id precisely so the hidden range survives a reload.
+     * row back. Each replacement carries `message-rewind:<from>:<ts>` in its message
+     * id; the hidden tail ends one event before the marker itself, because terminal
+     * non-surface rows (a turn error, for example) sit after the last surface node.
      */
     function ensureMasks(ctx, sessionId) {
       const binding = ctx.sessions.binding(sessionId);
@@ -385,17 +404,11 @@ window.__ModuleLoader__.load({
         const message = data === null || typeof data !== 'object' ? undefined : data.message;
         const id = message === null || typeof message !== 'object' ? undefined : message.id;
         if (typeof id !== 'string' || !id.startsWith('message-rewind:')) continue;
-        if (masks.some((mask) => mask.id === id)) continue;
-        const parts = id.split(':');
-        const from = Number(parts[1]);
-        const to = Number(parts[2]);
-        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to < from) continue;
-        masks.push({ id, sessionId, from, to, events: new WeakSet(), count: -1, stop: undefined });
-        added = true;
+        const from = Number(id.split(':')[1]);
+        if (!Number.isSafeInteger(from) || from < 0) continue;
+        if (createMask(ctx, sessionId, from, event.seq - 1, id)) added = true;
       }
-      if (!added) return;
-      for (const mask of masks) if (mask.sessionId === sessionId) refreshMask(mask, binding);
-      reinstallMask(ctx);
+      if (added) reinstallMask(ctx);
     }
 
     /** POST one rewind to the Host half and map its refusal onto a message key. */
@@ -460,7 +473,7 @@ window.__ModuleLoader__.load({
           return result;
         }
 
-        addMask(ctx, sessionId, result.cutSeq, result.endSeq, result.markerId);
+        addMask(ctx, sessionId, result.cutSeq, result.markerSeq - 1, result.markerId);
 
         let filled = await fillComposer(ctx, sessionId, replacement, BINDING_WAIT_MS);
         if (!filled) filled = await fillComposer(ctx, sessionId, replacement, BINDING_RETRY_MS);

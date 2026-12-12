@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-12-13
+
+Fixes from an adversarial review of 1.1.0.
+
+### Fixed
+
+- **Quiescence failed open.** A timeout or a rejected `whenIdle()` still permitted the replacement, and a prompt queued during the waits survived it. The Host now polls the turn until it leaves `running`, refuses when it did not settle, and re-checks the inbox before appending.
+- **Restored masks did not track the window.** Masks rebuilt from durable markers were created without an `eventSource` subscription, and change detection compared only the count and the two ends — a replace that swaps interior events kept the mask stale. Every covered object is now compared, and restored masks go through the same subscribed creation path.
+- **The mask stopped at the surface tail.** Terminal non-surface rows (a turn error, for example) sit after the last surface node, so the mask now covers `[cut, markerSeq - 1]`.
+- **Marker ids collided across sessions.** Masks are keyed by `(sessionId, markerId)`; a fork seed inheriting the same marker id no longer suppresses the other session's mask. The Host now returns the marker id it computed.
+
 ## [1.1.0] — 2026-12-13
 
 **Rewind happens in the same session.** 1.0.0 forked a child session at the cut, which added a sidebar row and a new session id every time. That is gone.

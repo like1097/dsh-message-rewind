@@ -19,6 +19,9 @@ const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,200}$/;
 /** How long a cancelled turn may take to settle before the rewind proceeds. */
 const IDLE_WAIT_MS = 8000;
 
+/** Poll interval while waiting for the cancelled turn to leave `running`. */
+const IDLE_POLL_MS = 100;
+
 /** Build one JSON response for the shared Fetch bridge. */
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -85,12 +88,24 @@ async function quiesce(ctx, session) {
   } catch (error) {
     return { ok: false, code: 'cancel-failed', detail: String(error?.message ?? error) };
   }
+
   if (typeof agent.whenIdle === 'function') {
     await Promise.race([
       Promise.resolve(agent.whenIdle()).catch(() => undefined),
       new Promise((resolve) => setTimeout(resolve, IDLE_WAIT_MS)),
     ]);
   }
+  // The replacement must land after the turn's last event; anything the cancelled
+  // turn still appends would otherwise sit *after* the marker and survive it.
+  const deadline = Date.now() + IDLE_WAIT_MS;
+  while (agent.status === 'running' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, IDLE_POLL_MS));
+  }
+  if (agent.status === 'running') return { ok: false, code: 'cancel-failed', detail: 'turn did not settle' };
+
+  // A prompt queued during the waits would survive the replacement and run after it.
+  const queuedNow = agent.inbox !== undefined && agent.inbox !== null && agent.inbox.hasPending === true;
+  if (queuedNow) return { ok: false, code: 'queued' };
   return { ok: true };
 }
 
@@ -123,9 +138,8 @@ function replaceTail(session, seq) {
       {
         message: {
           // The id is the durable record the client reads back after a reload: it
-          // encodes the hidden range, because the window entries do not expose
-          // `surfaceOp` to the browser.
-          id: 'message-rewind:' + seq + ':' + endSeq + ':' + Date.now().toString(36),
+          // encodes the cut, and the client derives the visible tail as `seq - 1`.
+          id: 'message-rewind:' + seq + ':' + Date.now().toString(36),
           role: 'system',
           source: { kind: 'system-prompt' },
           // Empty content is the whole point: it derives no model message.
@@ -184,6 +198,7 @@ async function handleRewind(ctx, request) {
     cutSeq: result.cutSeq,
     endSeq: result.endSeq,
     markerSeq: result.markerSeq,
+    markerId: result.markerId,
   });
 }
 

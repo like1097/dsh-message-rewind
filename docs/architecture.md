@@ -62,8 +62,10 @@ The only session-safe key is the event object itself: the assembler hands `match
 
 Two consequences:
 
-- **The mask must be rebuilt after a window change.** A replacement or resync creates fresh objects, so the set is recollected from `eventSource.getSnapshot()` on every notification; a stale set would silently unmask.
+- **The mask must be rebuilt after a window change.** A replacement or resync creates fresh objects, so the set is recollected on every `eventSource` notification; the comparison checks *every* covered object, because a replace can keep the count and both ends while swapping the interior. A stale set would silently unmask.
 - **The roster change is what hides rows.** A null view cannot withdraw an already materialized node incrementally. Registering (or re-registering) the Definition rebuilds every binding, which is why the mask is installed once per rewind and not on every render.
+
+The masked range is `[cutSeq, markerSeq - 1]` — **not** the surface's `endSeq`. Terminal rows that are not surface nodes (a turn error, for instance) sit after the last surface node and would otherwise stay visible. Masks are keyed by `(sessionId, markerId)` because fork seeds keep the same message ids, so a marker inherited by another session must neither hide this session's rows nor be skipped as a duplicate.
 
 ## Why the Host owns the append
 
