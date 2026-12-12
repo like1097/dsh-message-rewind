@@ -258,7 +258,23 @@ window.__ModuleLoader__.load({
       target: 'chat',
       match(event) {
         if (event === undefined || event === null || masks.length === 0) return null;
-        for (const mask of masks) if (mask.events.has(event)) return { exclusive: true, id: mask.id };
+        for (const mask of masks) {
+          if (!mask.events.has(event)) continue;
+          // A unique id per event: the context is keyed by it, and the builder below
+          // produces nothing, so each masked event simply resolves to no node.
+          return { id: mask.id + ':' + String(event.seq), role: 'start', exclusive: true };
+        }
+        return null;
+      },
+      // A Definition that declares `target` must also declare `buildViewNode`, and the
+      // lifecycle hooks are called for every accepted match.
+      start() {
+        return null;
+      },
+      update() {
+        return null;
+      },
+      buildViewNode() {
         return null;
       },
     };
@@ -326,10 +342,15 @@ window.__ModuleLoader__.load({
       return true;
     }
 
-    /** Add one mask for a rewound range and force the rebuild that hides the rows. */
-    function addMask(ctx, sessionId, from, to) {
+    /**
+     * Register one mask for a rewound range, subscribe it to window changes, and
+     * force the rebuild that hides the rows.
+     */
+    function addMask(ctx, sessionId, from, to, id) {
+      const key = id === undefined ? sessionId + ':' + from + ':' + to : id;
+      if (masks.some((mask) => mask.id === key)) return;
       const binding = ctx.sessions.binding(sessionId);
-      const mask = { id: sessionId + ':' + from + ':' + to, from, to, events: new WeakSet(), count: -1, stop: undefined };
+      const mask = { id: key, sessionId, from, to, events: new WeakSet(), count: -1, stop: undefined };
       masks.push(mask);
       refreshMask(mask, binding);
       const source = binding === undefined ? undefined : binding.eventSource;
@@ -338,6 +359,42 @@ window.__ModuleLoader__.load({
           if (refreshMask(mask, binding)) reinstallMask(ctx);
         });
       }
+      reinstallMask(ctx);
+    }
+
+    /**
+     * Rebuild this session's masks from the durable markers in its own window.
+     *
+     * A mask lives in page memory, so a reload would otherwise bring every rewound
+     * row back. Each replacement carries `message-rewind:<from>:<to>:<ts>` in its
+     * message id precisely so the hidden range survives a reload.
+     */
+    function ensureMasks(ctx, sessionId) {
+      const binding = ctx.sessions.binding(sessionId);
+      if (binding === undefined) return;
+      const source = binding.eventSource;
+      if (source === undefined || typeof source.getSnapshot !== 'function') return;
+      const snapshot = source.getSnapshot();
+      const entries = snapshot !== undefined && Array.isArray(snapshot.entries) ? snapshot.entries : [];
+
+      let added = false;
+      for (const entry of entries) {
+        const event = eventOf(entry);
+        if (event === undefined || event.type !== 'system/message') continue;
+        const data = event.data;
+        const message = data === null || typeof data !== 'object' ? undefined : data.message;
+        const id = message === null || typeof message !== 'object' ? undefined : message.id;
+        if (typeof id !== 'string' || !id.startsWith('message-rewind:')) continue;
+        if (masks.some((mask) => mask.id === id)) continue;
+        const parts = id.split(':');
+        const from = Number(parts[1]);
+        const to = Number(parts[2]);
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || to < from) continue;
+        masks.push({ id, sessionId, from, to, events: new WeakSet(), count: -1, stop: undefined });
+        added = true;
+      }
+      if (!added) return;
+      for (const mask of masks) if (mask.sessionId === sessionId) refreshMask(mask, binding);
       reinstallMask(ctx);
     }
 
@@ -361,7 +418,7 @@ window.__ModuleLoader__.load({
         return { ok: false, reason: response.status === 404 ? 'error.endpoint' : 'error.fork', detail: 'HTTP ' + String(response.status) };
       }
       if (body === null || typeof body !== 'object') return { ok: false, reason: 'error.endpoint', detail: 'HTTP ' + String(response.status) };
-      if (body.ok === true) return { ok: true, cutSeq: body.cutSeq, endSeq: body.endSeq, markerSeq: body.markerSeq };
+      if (body.ok === true) return { ok: true, cutSeq: body.cutSeq, endSeq: body.endSeq, markerSeq: body.markerSeq, markerId: body.markerId };
 
       const error = body.error === undefined || body.error === null ? {} : body.error;
       const map = {
@@ -403,7 +460,7 @@ window.__ModuleLoader__.load({
           return result;
         }
 
-        addMask(ctx, sessionId, result.cutSeq, result.endSeq);
+        addMask(ctx, sessionId, result.cutSeq, result.endSeq, result.markerId);
 
         let filled = await fillComposer(ctx, sessionId, replacement, BINDING_WAIT_MS);
         if (!filled) filled = await fillComposer(ctx, sessionId, replacement, BINDING_RETRY_MS);
@@ -683,6 +740,13 @@ window.__ModuleLoader__.load({
       const copyPending = React.useRef(false);
       const focusTimer = React.useRef(null);
       const mounted = React.useRef(true);
+
+      // Every rendered prompt row re-asserts this session's masks, so a reload (or a
+      // window replacement that outlived the page) still hides the rewound tail.
+      React.useEffect(() => {
+        if (ctx === undefined || ctx === null || seq === undefined) return;
+        ensureMasks(ctx, sessionId);
+      }, [ctx, sessionId, seq]);
 
       React.useEffect(
         () => () => {

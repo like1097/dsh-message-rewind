@@ -122,7 +122,10 @@ function replaceTail(session, seq) {
       'system/message',
       {
         message: {
-          id: 'message-rewind:' + seq + ':' + Date.now().toString(36),
+          // The id is the durable record the client reads back after a reload: it
+          // encodes the hidden range, because the window entries do not expose
+          // `surfaceOp` to the browser.
+          id: 'message-rewind:' + seq + ':' + endSeq + ':' + Date.now().toString(36),
           role: 'system',
           source: { kind: 'system-prompt' },
           // Empty content is the whole point: it derives no model message.
@@ -138,7 +141,13 @@ function replaceTail(session, seq) {
     return { ok: false, code: 'append-rejected', detail: String(error?.message ?? error) };
   }
 
-  return { ok: true, cutSeq: seq, endSeq, markerSeq: event.seq };
+  return {
+    ok: true,
+    cutSeq: seq,
+    endSeq,
+    markerSeq: event.seq,
+    markerId: event.data.message.id,
+  };
 }
 
 /**
