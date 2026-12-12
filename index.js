@@ -127,6 +127,13 @@ function replaceTail(session, seq) {
   if (index === -1) return { ok: false, code: 'not-on-surface' };
   if (index === 0) return { ok: false, code: 'system-head' };
 
+  // Only a human prompt may be recalled: the client renders buttons on nothing else,
+  // and a stray seq must not be able to cut the conversation at a tool result.
+  const target = session.log.find((entry) => entry.seq === seq);
+  if (target === undefined || target.type !== 'user/message') return { ok: false, code: 'not-a-prompt' };
+  const origin = target.data?.source;
+  if (origin === null || typeof origin !== 'object' || origin.kind !== 'user') return { ok: false, code: 'not-a-prompt' };
+
   const endSeq = list[list.length - 1];
   const shadowed = list.slice(index);
   if (shadowed.length === 0 || shadowed[shadowed.length - 1] !== endSeq) return { ok: false, code: 'no-tail' };

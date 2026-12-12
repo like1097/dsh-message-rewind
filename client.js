@@ -437,6 +437,7 @@ window.__ModuleLoader__.load({
       const map = {
         queued: 'error.queued',
         'not-on-surface': 'error.notOnSurface',
+        'not-a-prompt': 'error.noTurn',
         'system-head': 'error.notOnSurface',
         'no-surface': 'error.notOnSurface',
         'no-tail': 'error.notOnSurface',
