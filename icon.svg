@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Message Rewind">
+  <title>Message Rewind</title>
+  <g fill="none" stroke="#247bbf" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M20 14H44a10 10 0 0 1 10 10v6a10 10 0 0 1-10 10H30" />
+    <path d="M20 14l-9 9 9 9" />
+    <path d="M22 34v18" />
+    <path d="M32 34v18" />
+    <path d="M12 34h30" />
+    <path d="M12 52h30" />
+  </g>
+  <circle cx="47" cy="46" r="7" fill="#247bbf" opacity="0.16" />
+  <path d="M43.5 50.5l7-7 2 2-7 7-3 1z" fill="#247bbf" />
+</svg>

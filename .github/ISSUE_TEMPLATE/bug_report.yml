@@ -1,0 +1,74 @@
+name: Bug report
+description: Something in the message row or the rewind went wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing: check [docs/troubleshooting.md](https://github.com/like1097/dsh-message-rewind/blob/main/docs/troubleshooting.md).
+        Most "no icons" reports are a bundle that is not selected in the profile, or a page that was not refreshed.
+
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DSH version
+      description: Output of `dsh --version`.
+      placeholder: 0.2.1-rc.2
+    validations:
+      required: true
+
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: The `version` field in the plugin's package.json.
+      placeholder: 1.0.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: action
+    attributes:
+      label: Which control
+      options:
+        - Recall (↶)
+        - Edit (✎)
+        - The icons do not appear
+        - Something else about the row
+    validations:
+      required: true
+
+  - type: dropdown
+    id: turn-state
+    attributes:
+      label: Was the turn finished when you pressed it?
+      options:
+        - Finished
+        - Still running
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: A screenshot helps. Include any `[message-rewind]` lines from the browser console.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: The page was refreshed after installing or updating the plugin
+        - label: `dsh --profile <profile> --dump-config` lists the `message-rewind` row
+        - label: The prompt is one I typed myself (not a steering message or injected context)

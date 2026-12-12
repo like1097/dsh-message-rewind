@@ -1,0 +1,13 @@
+# Dependencies (the package has none, but a hand-linked profile can drop these here)
+node_modules/
+pnpm-lock.yaml
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local verification output
+*.log

@@ -1,0 +1,53 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  syntax:
+    name: Syntax and manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Parse the JavaScript halves
+        run: |
+          node --check index.js
+          node --check client.js
+
+      - name: Validate the manifests and locale files
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const read = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
+            const pkg = read("package.json");
+            for (const p of ["locale/en.json", "locale/zh.json"]) read(p);
+            const required = ["index.js", "client.js", "cordis.patch.yml", "README.md"];
+            for (const file of required) {
+              if (!fs.existsSync(file)) throw new Error("missing " + file);
+            }
+            if (!pkg.dsh?.bundle?.patch) throw new Error("package.json has no dsh.bundle.patch");
+            if (!pkg.dsh?.client) throw new Error("package.json has no dsh.client");
+            for (const sub of [".", "./client", "./icon"]) {
+              if (!pkg.exports?.[sub]) throw new Error("package.json exports." + sub + " is missing");
+            }
+            console.log("manifest ok:", pkg.name + "@" + pkg.version);
+          '
+
+      - name: Check that the icon is inside the package and small enough
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const size = fs.statSync("icon.svg").size;
+            if (size > 256 * 1024) throw new Error("icon.svg exceeds 256 KiB");
+            const text = fs.readFileSync("icon.svg", "utf8");
+            if (!text.includes("<svg")) throw new Error("icon.svg is not an SVG");
+            console.log("icon ok:", size, "bytes");
+          '
