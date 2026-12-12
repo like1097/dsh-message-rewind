@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.2] — 2026-12-13
+
+### Fixed
+
+- The endpoint accepted any surface node seq, so a stray request could cut the conversation at a tool result or an assistant step. It now requires a user-authored `user/message` and refuses with `not-a-prompt` otherwise.
+
 ## [1.1.1] — 2026-12-13
 
 Fixes from an adversarial review of 1.1.0.
