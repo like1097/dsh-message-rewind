@@ -85,28 +85,33 @@ Or ask the agent to run `cordis_inspect_query` on `Config.listConfigs` with `nam
 **Recall** puts the original text in the composer and sends nothing.
 **Edit** opens a small editor under the message. `Ctrl`/`Cmd`+`Enter` or **Rewind and fill** commits; `Esc` cancels. Either way the text lands in the composer, so you can adjust it there with the full composer (attachments, `@` references, history) before pressing Enter.
 
-A rewind is a **branch**, not a delete: the parent session keeps every event and is renamed with a ` (rewound)` suffix so the sidebar stays unambiguous. Rename it back or archive it whenever you like.
+A rewind happens **in your current session**: the row, the session id and the composer all stay put. The durable log keeps the events, so nothing is destroyed — but the transcript and the model's history both continue from before the prompt.
 
 ## How it works
 
+Rewinding happens **in place**: the same session, the same sidebar row, the same composer.
+
 ```text
-user presses ↶ on prompt P (event seq 41)
+user presses ↶ on prompt P (user/message, seq 41)
         │
-        ├─ locate the cut: the nearest turn/start at or before seq 41, walked back
-        │  over the inbox enqueues that sit immediately before it        → seq 12
-        ├─ refuse if the prefix would hand the child a still-pending copy
-        │  of P, or any queued work that would auto-run on open
+        ├─ Host quiesces the session (cancel the running turn, wait for idle)
+        ├─ Host resolves the span on the live model surface
+        │     startSeq = the surface node carrying P
+        │     endSeq   = the last current surface node
+        ├─ Host appends ONE empty system message with
+        │     surfaceOp: { op: 'replace', startSeq, endSeq }
+        │     content: []  →  deriveEventMessage() returns null  →  the next
+        │     request derives from the prefix alone
         │
-        ├─ session.fork({ sessionId, atSeq: 12 })      → child session
-        │     transcript + model history = everything before P, nothing after
-        ├─ uiWorkspace.openSession(child)              → you are looking at the rewind
-        └─ conversation.input.requestDraftInitialization(binding, { prompt: P.text })
-              → the text is back in the composer, unsent
+        └─ Client claims the same range away from the Chat target with an
+              exclusive Conversation Definition, so those rows produce no node,
+              then hands the text back through the composer's own draft API
 ```
 
-No DOM hiding, no `deriveMessages` patching, no new event types. The parent log is append-only and untouched; the only durable change to it is one `session/title` event from the rename.
+No `sessions.fork`, no second session id, no navigation. The durable log keeps every event — nothing is rewritten — but the transcript and the model's history both behave as if the prompt and its tail never happened.
 
-Full design notes, including the two cut invariants and why they are load-bearing: [`docs/architecture.md`](docs/architecture.md).
+Full design notes, including the surface contract and the identity-scoped mask: [`docs/architecture.md`](docs/architecture.md).
+
 
 ### The one seat it replaces
 
@@ -127,10 +132,11 @@ The plugin reads session events only through the public `SessionBinding.eventSou
 ## Known limits
 
 - **Media prompts are refused.** Draft initialization takes text, so rewinding a prompt that carries images or files would silently turn it into a text-only prompt. The plugin refuses with a message instead.
-- **Queued prompts block the rewind.** If a prompt is still sitting in the inbox at the cut, the child would inherit it and its driver would send it the moment the session opens. The plugin detects this and refuses, asking you to clear the queue.
-- **The oldest loaded turn of a very long session may refuse.** When the history window is not the complete log, the queue fold has no trustworthy baseline; a cut within three events of the window start is refused rather than guessed.
+- **Queued drafts block the rewind.** A rewind cancels a running turn, which clears the composer queue; the plugin refuses rather than silently dropping messages you have not sent.
+- **A compacted prompt cannot be rewound.** The replacement has to start at a surface node that still exists; once a compaction has shadowed the prompt, the plugin says so instead of guessing.
+- **Nothing is erased.** The durable log still holds every event, so audit, search and export still see them. Only the transcript projection and the model surface change.
+- **Tool side effects are not undone.** Files a tool already wrote stay written.
 - **`@`-reference chips degrade to plain text.** The composer draft is a string; reference spans are not reconstructed.
-- **Tool side effects are not undone.** The transcript and model history rewind; files a tool already wrote stay written.
 
 ## Troubleshooting
 
@@ -138,11 +144,12 @@ The plugin reads session events only through the public `SessionBinding.eventSou
 |---|---|---|
 | No icons on any message | Plugin not active in this profile | `--dump-config` should list `message-rewind`; refresh the page |
 | Icons missing on one message | That row is a steering message or injected context, not a prompt | Expected — only `source.kind === 'user'` rows get controls |
-| "This prompt is not in the loaded history yet" | The turn is older than the loaded window | Scroll up to load more history, then retry |
-| "Queued messages sit next to this prompt" | Pending inbox work at the cut | Clear the composer queue, then retry |
-| "…carries images or files" | Media prompt | Recall it by hand |
+| "This prompt is not in the loaded history yet" | The row is older than the loaded window | Scroll up to load more history, then retry |
+| "This prompt is no longer part of the current model history" | The range was already shadowed by a compaction or an earlier rewind | Rewind to an earlier prompt, or start a new one |
+| "Drafts are waiting in the composer" | A rewind cancels the running turn, which clears the queue | Send or discard the drafts, then retry |
+| "This prompt carries images or files" | Media prompt; the composer draft is text-only | Recall it by hand |
+| "The Host half did not load" | The endpoint answered 404 | Restart DSH; confirm the package's `index.js` is installed |
 | Rewound, but the composer stayed empty | The draft write never landed (21 s of retries) | The text was copied to the clipboard; paste it |
-| Two sessions with similar titles | The fork inherited the title | The parent gets a ` (rewound)` suffix; archive it if you no longer need it |
 
 More detail: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 

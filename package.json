@@ -1,9 +1,9 @@
 {
   "name": "dsh-message-rewind",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "Edit or recall a message you already sent, and roll the DSH conversation back to just before it.",
+  "description": "Edit or recall a message you already sent, and roll the DSH conversation back to just before it — in the same session.",
   "keywords": [
     "dsh",
     "deepseek-harness",

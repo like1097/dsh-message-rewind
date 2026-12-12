@@ -1,8 +1,8 @@
 # In-session rewind (same session id)
 
-Status: **design, not yet implemented.** This document records why the shipped 1.0.0 build forks, what the platform actually supports for an in-place rewind, and the exact sequence a same-session implementation must follow.
+Status: **implemented in 1.1.0.** This document records why 1.0.0 forked, what the platform actually supports for an in-place rewind, and the exact sequence the shipped code follows. The mechanics live in [`architecture.md`](architecture.md); this file is the decision record.
 
-## Why 1.0.0 forks
+## Why 1.0.0 forked
 
 The session log is append-only and is the only source of truth: "events are contiguous from seq 0 and never rewritten" (`dsh-session-persistence`). The transcript is assembled from **append-origin** events; a `surfaceOp: {op:'replace'}` copy is model-only on purpose, so a landed replacement rewords the next request but leaves the human transcript intact. That is why compaction shows a `compaction` row instead of erasing rows.
 

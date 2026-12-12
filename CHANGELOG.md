@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-13
+
+**Rewind happens in the same session.** 1.0.0 forked a child session at the cut, which added a sidebar row and a new session id every time. That is gone.
+
+### Changed
+
+- The rewind is now an in-place surface replacement: the Host appends one empty `system/message` whose `surfaceOp` collapses the prompt and its tail into a node that derives no model message. The session id, the sidebar row and the composer binding never change.
+- The transcript hides the same range with an exclusive Conversation Definition scoped by **event object identity**, because `match(event)` receives no session id and a `seq >= cut` test would hide rows in every session.
+- The mask is recollected and re-registered whenever the binding's event window is replaced, so a resync cannot silently unmask the rows.
+- `sessions.fork`, `uiWorkspace.openSession` and the parent-title suffix were removed.
+
+### Added
+
+- Host half (`index.js`): a `/api/message-rewind/rewind` POST route that quiesces the session, resolves the span from `session.surface.nodes`, appends the replacement, and returns typed refusals (`queued`, `not-on-surface`, `system-head`, `append-rejected`, …).
+- The client maps each refusal onto a localized message and falls back to a clear error when the Host half is missing.
+
+### Verified
+
+- Replayed 565 real prompts from 48 session logs through a simulator of the surface fold and `deriveEventMessage`: **352** replacements satisfy every surface rule and remove the prompt and its tail from the derived messages; **0** failures. The remaining 213 are prompts already shadowed by a compaction or an earlier replacement, which the plugin refuses by design.
+
+### Known limits
+
+- Media prompts are refused rather than degraded.
+- Queued drafts block the rewind (a cancel would clear them).
+- A compacted prompt cannot be rewound.
+- The durable log still contains the old events; audit, search and export still see them.
+
 ## [1.0.0] — 2026-12-13
 
 First public release. Verified against DSH `0.2.1-rc.2`.

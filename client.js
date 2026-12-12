@@ -4,23 +4,20 @@
  * Two verbs on a prompt you already sent:
  *
  *   撤回 (arrow)  roll the conversation back to just before that prompt and put
- *                its text back into the composer.
+ *                its text back into the composer — in the same session.
  *   编辑 (pen)   same rewind, but you rewrite the text in place first and the
  *                edited version lands in the composer.
  *
- * Both verbs use the log primitives the Harness already owns instead of editing
- * the record:
+ * The rewind happens in place, on the session you are already in. The Host half
+ * appends one empty `system/message` whose `surfaceOp` replaces the prompt and
+ * everything after it on the model surface; empty content derives no model
+ * message, so the next request sees exactly the prefix. This half then claims the
+ * same range away from the Chat target with an exclusive Conversation Definition,
+ * so those rows produce no node, and puts the text back through the composer's own
+ * draft-initialization face.
  *
- *   1. `session.fork({ atSeq })` copies the exact inclusive event prefix that
- *      ends right before the turn which carried the prompt. The child session
- *      therefore has the transcript *and* the model history of everything that
- *      came before it, and nothing after it. The append-only parent log is never
- *      rewritten, so a rewind is always recoverable.
- *   2. The child is opened as the main panel, so what the user sees is the
- *      rolled-back conversation.
- *   3. The recalled text goes back into the child's composer through the
- *      Conversation draft-initialization face — the same entry point a prepared
- *      "new session with a prompt" uses.
+ * Nothing is rewritten: the durable log keeps every event, `sessions.fork` is not
+ * called, and no second session appears. See `docs/in-place-rewind.md`.
  *
  * The controls live on the user message row itself. That seat is a keyed Chat
  * node renderer, so this package replaces the `user` renderer and rebuilds the
@@ -55,14 +52,15 @@ window.__ModuleLoader__.load({
       'error.fork': '回退失败',
       'error.empty': '内容不能为空',
       'error.media': '这条提问带图片或附件，回退只能还原文字，先手动处理这条',
-      'error.queued': '这条提问附近还有排队中的消息，回退会把它们一起带进新会话；等队列清空再试',
+      'error.queued': '输入框里还有没发出去的消息，回退会取消在跑的这一轮并把它们清掉；先处理掉队列再试',
       'error.busy': '正在回退另一条消息，稍等一下',
-      'error.partial': '这条提问太靠前了，历史还没全部加载，先滚到会话最上面再试',
+      'error.notOnSurface': '这条提问已经不在当前模型历史里了（多半被压缩或先前的回退覆盖过），换一条再试',
+      'error.append': '服务端拒绝了这次回退，先看日志再试',
+      'error.endpoint': 'Host 那一半没加载起来（回退接口 404），重启 DSH 或检查这个包是否装全了',
       'error.draft': '会话已回退，但输入框没收下原文；文本已复制到剪贴板',
       'editor.label': '改写这条提问',
       'clock.md': '{m}月{d}日',
       'clock.ymd': '{y}年{m}月{d}日',
-      'meta.sourceSuffix': '（已回退）',
     };
 
     const en = {
@@ -80,14 +78,15 @@ window.__ModuleLoader__.load({
       'error.fork': 'Rewind failed',
       'error.empty': 'The text cannot be empty',
       'error.media': 'This prompt carries images or files; a rewind can only restore its text',
-      'error.queued': 'Queued messages sit next to this prompt and would move into the new session with it; clear the queue first',
+      'error.queued': 'Drafts are waiting in the composer; a rewind cancels the running turn and clears them, so send or discard them first',
       'error.busy': 'Another rewind is running for this session; try again in a moment',
-      'error.partial': 'This prompt sits too close to the start of the loaded history; scroll to the top of the session and retry',
+      'error.notOnSurface': 'This prompt is no longer part of the current model history (compacted, or covered by an earlier rewind); try another one',
+      'error.append': 'The Host refused this rewind; check the log for the reason',
+      'error.endpoint': 'The Host half did not load (rewind endpoint 404); restart DSH or check that this package is installed whole',
       'error.draft': 'The session was rewound, but the composer refused the text; it is on the clipboard',
       'editor.label': 'Rewrite this prompt',
       'clock.md': '{m}/{d}',
       'clock.ymd': '{y}/{m}/{d}',
-      'meta.sourceSuffix': ' (rewound)',
     };
 
     /** Rewind landing window: how long to wait for the child Session binding. */
@@ -148,155 +147,45 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * True when one inbox item is the same send as this prompt.
+     * Locate one prompt in the loaded window.
      *
-     * The send's `source.rpcId` is exact, so it is the only test used when the
-     * prompt carries one; matching on text would confuse a repeated prompt with a
-     * still-queued copy of it.
-     */
-    function sameItem(item, text, rpcId) {
-      if (item === null || typeof item !== 'object') return false;
-      const origin = item.source;
-      if (rpcId !== undefined) {
-        return origin !== null && typeof origin === 'object' && origin.rpcId === rpcId;
-      }
-      const itemText = textOfContent(item.content);
-      return text !== '' && itemText === text;
-    }
-
-    /**
-     * Describe the inbox work a child would inherit from this prefix.
-     *
-     * The child resumes its own driver the moment it opens, and the driver runs a
-     * turn whenever the inbox has pending work — so a prefix that still holds a
-     * queued item would make the rewound conversation immediately send it.
-     *
-     * @returns `inherits` when the prefix holds a copy of this prompt (answerable
-     *   from any window), and `pending` — the residual count — only when the loaded
-     *   window is the complete log, because the splice fold needs a true empty
-     *   baseline. `pending` is -1 when it cannot be answered.
-     */
-    function inboxAtCut(bySeq, boundary, text, rpcId, complete) {
-      let inherits = false;
-      const ordered = [...bySeq.values()].sort((left, right) => left.seq - right.seq);
-      for (const event of ordered) {
-        if (event.seq > boundary) break;
-        if (event.type !== 'agent/inbox/spliced') continue;
-        const inserted = event.data !== null && typeof event.data === 'object' && Array.isArray(event.data.inserted) ? event.data.inserted : [];
-        for (const item of inserted) {
-          if (sameItem(item, text, rpcId)) {
-            inherits = true;
-            break;
-          }
-        }
-        if (inherits) break;
-      }
-      if (inherits || !complete) return { inherits, pending: inherits ? 1 : -1 };
-
-      const lists = { 'next-turn': [], 'next-step': [] };
-      for (const event of ordered) {
-        if (event.seq > boundary) break;
-        if (event.type !== 'agent/inbox/spliced') continue;
-        const data = event.data === null || typeof event.data !== 'object' ? {} : event.data;
-        if (typeof data.target !== 'string' || !Array.isArray(lists[data.target])) continue;
-        const list = lists[data.target];
-        const start = Number.isInteger(data.start) && data.start >= 0 && data.start <= list.length ? data.start : 0;
-        const removed = Number.isInteger(data.removedCount) && data.removedCount > 0 ? data.removedCount : 0;
-        const inserted = Array.isArray(data.inserted) ? data.inserted : [];
-        lists[data.target] = [...list.slice(0, start), ...inserted, ...list.slice(start + removed)];
-      }
-      return { inherits, pending: lists['next-turn'].length + lists['next-step'].length };
-    }
-
-    /**
-     * Locate the rewind point for one prompt.
-     *
-     * The loop records `turn/start` before it records the step's messages, so the
-     * cut that removes this prompt and everything after it starts from the event
-     * just before `turn/start`. That event is the prompt's own inbox enqueue
-     * (`agent/inbox/spliced` with `inserted`), and a prefix that includes it would
-     * hand the child a still-pending copy of the original prompt — the child would
-     * run the old text before the replacement. Walk back over those enqueues so the
-     * cut lands on the previous turn's close instead.
+     * An in-place rewind needs no turn boundary: the Host replaces the model
+     * surface from this prompt's own surface node onward. The client still needs
+     * the text to hand back to the composer, whether the row is a prompt at all,
+     * and whether it carries media the composer cannot restore.
      *
      * @param binding - retained Session binding carrying the live event window.
      * @param seq - the prompt's `user/message` seq.
-     * @returns the cut, the prompt text, whether it is user-authored, whether it
-     *   carries non-text content the composer cannot restore, and what inbox work
-     *   the child would inherit (`pending` -1 when unknowable, `edge` when the cut
-     *   sits too close to the window start for the answer to be trusted).
+     * @returns the text, the authorship flag and the media flag, or undefined when
+     *   the prompt is not in the loaded window.
      */
-    function locatePrompt(binding, seq) {
+    function findPrompt(binding, seq) {
       const source = binding === undefined ? undefined : binding.eventSource;
       if (source === undefined || typeof source.getSnapshot !== 'function') return undefined;
       const snapshot = source.getSnapshot();
       const entries = snapshot !== undefined && Array.isArray(snapshot.entries) ? snapshot.entries : [];
 
-      const bySeq = new Map();
+      let prompt;
       for (const entry of entries) {
         const event = eventOf(entry);
-        if (event !== undefined) bySeq.set(event.seq, event);
+        if (event === undefined || event.seq !== seq) continue;
+        prompt = event;
+        break;
       }
-
-      let turnStart;
-      for (const event of bySeq.values()) {
-        if (event.type !== 'turn/start' || event.seq > seq) continue;
-        if (turnStart === undefined || event.seq > turnStart) turnStart = event.seq;
-      }
-      if (turnStart === undefined) return undefined;
-
-      let boundary = turnStart - 1;
-      if (bySeq.get(boundary) === undefined) return undefined;
-      while (boundary >= 0) {
-        const event = bySeq.get(boundary);
-        if (event === undefined) break;
-        if (event.type !== 'agent/inbox/spliced') break;
-        const inserted = event.data !== null && typeof event.data === 'object' && Array.isArray(event.data.inserted) ? event.data.inserted : [];
-        if (inserted.length === 0) break;
-        boundary -= 1;
-      }
-      if (boundary < 0) boundary = 0;
-      // The walk-back must stop on a real event; a window that starts mid-enqueue
-      // cannot answer, so ask the user for another page instead of guessing.
-      if (boundary > 0 && bySeq.get(boundary) === undefined) return undefined;
-
-      let prompt = bySeq.get(seq);
-      if (prompt === undefined || prompt.type !== 'user/message') {
-        prompt = undefined;
-        for (const event of bySeq.values()) {
-          if (event.type !== 'user/message' || event.seq <= turnStart) continue;
-          const origin = event.data === null || typeof event.data !== 'object' ? undefined : event.data.source;
-          if (origin === null || typeof origin !== 'object' || origin.kind !== 'user') continue;
-          if (prompt === undefined || event.seq < prompt.seq) prompt = event;
-        }
-      }
-      if (prompt === undefined) return undefined;
+      if (prompt === undefined || prompt.type !== 'user/message') return undefined;
 
       const origin = prompt.data === null || typeof prompt.data !== 'object' ? undefined : prompt.data.source;
-      const authored = origin !== null && typeof origin === 'object' && origin.kind === 'user';
       const content = prompt.data === undefined ? undefined : prompt.data.content;
-      const media = Array.isArray(content)
-        ? content.some((block) => block !== null && typeof block === 'object' && block.type !== 'text')
-        : false;
-
-      const text = textOfContent(content);
-      const rpcId = origin !== null && typeof origin === 'object' && typeof origin.rpcId === 'string' ? origin.rpcId : undefined;
-      const complete = snapshot !== undefined && snapshot.hasMore !== true;
-      let minSeq = boundary;
-      for (const event of bySeq.values()) if (event.seq < minSeq) minSeq = event.seq;
-      const inbox = inboxAtCut(bySeq, boundary, text, rpcId, complete);
-
       return {
-        boundary,
-        text,
-        authored,
-        media,
-        inherits: inbox.inherits,
-        pending: inbox.pending,
-        // A cut this close to the window start could hide an enqueue just below it.
-        edge: !complete && boundary - minSeq < 3,
+        seq,
+        text: textOfContent(content),
+        authored: origin !== null && typeof origin === 'object' && origin.kind === 'user',
+        media: Array.isArray(content)
+          ? content.some((block) => block !== null && typeof block === 'object' && block.type !== 'text')
+          : false,
       };
     }
+
 
     /** Human-readable failure text for an unknown rejection. */
     function messageOf(error) {
@@ -350,69 +239,174 @@ window.__ModuleLoader__.load({
       });
     }
 
+    /** Masks registered for this page: one per completed in-place rewind. */
+    const masks = [];
+
     /**
-     * Mark the source Session's title so the two sessions in the sidebar stay
-     * distinguishable. This appends one durable title event to the parent log; no
-     * message event is touched and the rename is reversible from the sidebar.
+     * Claim the shadowed events away from the Chat target.
+     *
+     * `match(event)` receives the event only — no session id — so the mask cannot
+     * be a `seq >= cut` test: every session has events in that range and their
+     * rows would vanish too. Identity is the only session-safe key, and the inner
+     * event objects are exactly what the assembler hands to `match`.
+     *
+     * Returning `exclusive` removes the event from every other Definition of the
+     * target and from the fallback, so it produces no Chat node at all.
      */
-    function markSource(ctx, sourceId, t) {
-      let remote;
-      try {
-        remote = typeof ctx.get === 'function' ? ctx.get('remote') : undefined;
-      } catch (error) {
-        remote = undefined;
+    const maskDefinition = {
+      kind: 'message-rewind-mask',
+      target: 'chat',
+      match(event) {
+        if (event === undefined || event === null || masks.length === 0) return null;
+        for (const mask of masks) if (mask.events.has(event)) return { exclusive: true, id: mask.id };
+        return null;
+      },
+    };
+
+    /** Resolve the Conversation event registry, or undefined when it is unavailable. */
+    function eventRegistry(ctx) {
+      const conversation = typeof ctx.get === 'function' ? ctx.get('uiConversation') : undefined;
+      if (conversation === undefined || conversation === null) return undefined;
+      const events = conversation.events;
+      return events === undefined || events === null ? undefined : events;
+    }
+
+    /** Disposer of the currently registered mask Definition. */
+    let maskDisposer;
+
+    /**
+     * Replace the mask Definition so the registry rebuilds every binding once.
+     *
+     * A null view cannot withdraw an already materialized node incrementally, so the
+     * roster change is what actually makes the shadowed rows disappear.
+     */
+    function reinstallMask(ctx) {
+      const events = eventRegistry(ctx);
+      if (events === undefined || typeof events.register !== 'function') return;
+      if (typeof maskDisposer === 'function') {
+        try {
+          maskDisposer();
+        } catch (error) {
+          /* already disposed */
+        }
+        maskDisposer = undefined;
       }
-      if (remote === undefined || remote === null) return;
-      const session = remote.session;
-      if (session === undefined || session === null || typeof session.rename !== 'function') return;
-      let title;
       try {
-        const byId = ctx.sessions.list.getSnapshot().byId;
-        title = byId[sourceId] === undefined ? undefined : byId[sourceId].title;
+        maskDisposer = events.register(maskDefinition);
       } catch (error) {
-        title = undefined;
+        console.warn('[message-rewind] could not install the transcript mask:', error);
       }
-      if (typeof title !== 'string' || title === '') return;
-      const marker = t('meta.sourceSuffix');
-      if (title.endsWith(marker)) return;
-      void Promise.resolve(session.rename({ sessionId: sourceId, title: title + marker }))
-        .then((result) => {
-          if (result !== null && typeof result === 'object' && result.ok === false) {
-            console.warn('[message-rewind] parent title rename rejected:', result.error);
-          }
-        })
-        .catch((error) => {
-          console.warn('[message-rewind] parent title rename failed:', error);
-        });
     }
 
     /**
-     * Roll one Session back to just before the turn that carried a prompt and
-     * land the replacement text in the child Session's composer.
+     * (Re)collect the event objects one mask covers.
      *
-     * The draft write is awaited: the caller only reports success once the text is
-     * really in the child's composer, so a silent loss cannot be mistaken for a
-     * completed rewind. A rewind already running for this Session refuses a second
-     * one, so two rows cannot fork the same Session at once.
+     * A replacement or resync rebuilds the window with fresh objects, which would
+     * silently unmask every row, so the set is recollected on the event-source
+     * notification instead of being cached once.
+     *
+     * @returns true when the collected set actually changed.
      */
-    async function rewind(ctx, t, sessionId, seq, text) {
+    function refreshMask(mask, binding) {
+      const source = binding === undefined ? undefined : binding.eventSource;
+      if (source === undefined || typeof source.getSnapshot !== 'function') return false;
+      const snapshot = source.getSnapshot();
+      const entries = snapshot !== undefined && Array.isArray(snapshot.entries) ? snapshot.entries : [];
+      const events = new WeakSet();
+      let count = 0;
+      for (const entry of entries) {
+        const event = eventOf(entry);
+        if (event === undefined || event.seq < mask.from || event.seq > mask.to) continue;
+        events.add(event);
+        count += 1;
+      }
+      if (mask.count === count) return false;
+      mask.events = events;
+      mask.count = count;
+      return true;
+    }
+
+    /** Add one mask for a rewound range and force the rebuild that hides the rows. */
+    function addMask(ctx, sessionId, from, to) {
+      const binding = ctx.sessions.binding(sessionId);
+      const mask = { id: sessionId + ':' + from + ':' + to, from, to, events: new WeakSet(), count: -1, stop: undefined };
+      masks.push(mask);
+      refreshMask(mask, binding);
+      const source = binding === undefined ? undefined : binding.eventSource;
+      if (source !== undefined && typeof source.subscribe === 'function') {
+        mask.stop = source.subscribe(() => {
+          if (refreshMask(mask, binding)) reinstallMask(ctx);
+        });
+      }
+      reinstallMask(ctx);
+    }
+
+    /** POST one rewind to the Host half and map its refusal onto a message key. */
+    async function requestRewind(sessionId, seq) {
+      let response;
+      try {
+        response = await fetch('/api/message-rewind/rewind', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, seq }),
+        });
+      } catch (error) {
+        return { ok: false, reason: 'error.fork', detail: messageOf(error) };
+      }
+      let body;
+      try {
+        body = await response.json();
+      } catch (error) {
+        // A missing route answers with the page or a plain 404 rather than our JSON.
+        return { ok: false, reason: response.status === 404 ? 'error.endpoint' : 'error.fork', detail: 'HTTP ' + String(response.status) };
+      }
+      if (body === null || typeof body !== 'object') return { ok: false, reason: 'error.endpoint', detail: 'HTTP ' + String(response.status) };
+      if (body.ok === true) return { ok: true, cutSeq: body.cutSeq, endSeq: body.endSeq, markerSeq: body.markerSeq };
+
+      const error = body.error === undefined || body.error === null ? {} : body.error;
+      const map = {
+        queued: 'error.queued',
+        'not-on-surface': 'error.notOnSurface',
+        'system-head': 'error.notOnSurface',
+        'no-surface': 'error.notOnSurface',
+        'no-tail': 'error.notOnSurface',
+        'session-unknown': 'error.noBinding',
+        'append-rejected': 'error.append',
+        'cancel-failed': 'error.append',
+      };
+      const code = typeof error.code === 'string' ? error.code : '';
+      return { ok: false, reason: map[code] ?? 'error.fork', detail: typeof error.message === 'string' ? error.message : undefined };
+    }
+
+    /**
+     * Rewind one session in place: replace the model surface from this prompt on,
+     * hide the same range in the transcript, and put the text back into the composer
+     * of the same session.
+     *
+     * The draft write is awaited, so a silent loss cannot be reported as success. A
+     * rewind already running for this Session refuses a second one.
+     */
+    async function rewind(ctx, sessionId, seq, text) {
       if (inFlight.has(sessionId)) return { ok: false, reason: 'error.busy' };
       inFlight.add(sessionId);
       try {
         const binding = ctx.sessions.binding(sessionId);
         if (binding === undefined) return { ok: false, reason: 'error.noBinding' };
-        const located = locatePrompt(binding, seq);
+        const located = findPrompt(binding, seq);
         if (located === undefined || located.authored === false) return { ok: false, reason: 'error.noTurn' };
         if (located.media) return { ok: false, reason: 'error.media' };
-        if (located.inherits || located.pending > 0) return { ok: false, reason: 'error.queued' };
-        if (located.pending < 0 && located.edge) return { ok: false, reason: 'error.partial' };
 
         const replacement = text === undefined ? located.text : text;
-        const childId = await ctx.sessions.fork({ sessionId, atSeq: located.boundary });
-        ctx.uiWorkspace.openSession(childId);
+        const result = await requestRewind(sessionId, seq);
+        if (!result.ok) {
+          if (result.detail !== undefined) console.warn('[message-rewind] rewind refused:', result.reason, result.detail);
+          return result;
+        }
 
-        let filled = await fillComposer(ctx, childId, replacement, BINDING_WAIT_MS);
-        if (!filled) filled = await fillComposer(ctx, childId, replacement, BINDING_RETRY_MS);
+        addMask(ctx, sessionId, result.cutSeq, result.endSeq);
+
+        let filled = await fillComposer(ctx, sessionId, replacement, BINDING_WAIT_MS);
+        if (!filled) filled = await fillComposer(ctx, sessionId, replacement, BINDING_RETRY_MS);
         if (!filled) {
           // The rewind itself succeeded; never lose the text on a composer that
           // refused the write.
@@ -424,8 +418,7 @@ window.__ModuleLoader__.load({
           }
         }
 
-        markSource(ctx, sessionId, t);
-        return { ok: true, childId, text: located.text, filled };
+        return { ok: true, text: located.text, filled };
       } finally {
         inFlight.delete(sessionId);
       }
@@ -727,7 +720,7 @@ window.__ModuleLoader__.load({
           setPhase('working');
           setNote(t('state.working'));
           try {
-            const result = await rewind(ctx, t, sessionId, seq, text);
+            const result = await rewind(ctx, sessionId, seq, text);
             if (!mounted.current) return;
             if (!result.ok) {
               setPhase('error');
@@ -759,7 +752,7 @@ window.__ModuleLoader__.load({
       const onEdit = React.useCallback(() => {
         if (phase === 'working') return;
         const binding = ctx === undefined || ctx === null ? undefined : ctx.sessions.binding(sessionId);
-        const located = binding === undefined || seq === undefined ? undefined : locatePrompt(binding, seq);
+        const located = binding === undefined || seq === undefined ? undefined : findPrompt(binding, seq);
         if (located === undefined || located.authored === false) {
           setPhase('error');
           setNote(t('error.noTurn'));
@@ -923,7 +916,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'sessions', 'uiWorkspace', 'locale'],
+      inject: ['slots', 'sessions', 'locale', 'uiConversation'],
       apply(ctx) {
         pluginCtx = ctx;
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'message-rewind: dictionaries');
@@ -936,6 +929,31 @@ window.__ModuleLoader__.load({
             tag.remove();
           };
         }, 'message-rewind: stylesheet');
+        // Unload must drop the mask Definition and every event-source subscription,
+        // or a reloaded page would keep claiming events with a stale roster.
+        ctx.effect(
+          () => () => {
+            for (const mask of masks) {
+              if (typeof mask.stop === 'function') {
+                try {
+                  mask.stop();
+                } catch (error) {
+                  /* already gone */
+                }
+              }
+            }
+            masks.length = 0;
+            if (typeof maskDisposer === 'function') {
+              try {
+                maskDisposer();
+              } catch (error) {
+                /* already gone */
+              }
+              maskDisposer = undefined;
+            }
+          },
+          'message-rewind: masks',
+        );
         ctx.slots.inject('conversation.chat.node', () =>
           ctx.slots.register(
             {
