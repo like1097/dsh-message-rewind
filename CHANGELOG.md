@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.3] — 2026-12-13
+
+### Fixed
+
+- **Every recall was rejected with `system/message turn must be a non-negative safe integer`.** The replacement marker is a `system/message`, and format v4 validates `turn` and `step` on every one of them as non-negative safe integers — both are required, not optional. The Host appended the marker without either field, so the append threw before anything reached the log: no surface replacement landed, nothing was recalled, and the raw validation error surfaced to the user instead of a typed refusal. The Host now derives the pair from the session's own log — the last `turn/start` turn and the last step the session recorded, with `0` as the floor for a session that has not opened a turn yet. v4 does not tie this row to an open turn, so the pair from the turn that just closed is the correct one.
+
 ## [1.1.2] — 2026-12-13
 
 ### Fixed

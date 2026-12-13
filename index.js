@@ -110,6 +110,54 @@ async function quiesce(ctx, session) {
 }
 
 /**
+ * Read the session's event log without assuming one private accessor shape.
+ * `log` is what the surface code in this file already reads; `snapshotEvents()`
+ * is the accessor the installed Session exposes. Either may be missing.
+ */
+function sessionEvents(session) {
+  try {
+    if (Array.isArray(session.log)) return session.log;
+  } catch (error) {
+    /* fall through to the accessor */
+  }
+  try {
+    if (typeof session.snapshotEvents === 'function') return session.snapshotEvents();
+  } catch (error) {
+    /* fall through to an empty log */
+  }
+  return [];
+}
+
+/**
+ * The turn and step the replacement has to carry.
+ *
+ * Format v4 validates both fields on every `system/message` as non-negative safe
+ * integers. They are required, not optional: when either is absent the append is
+ * rejected with `system/message turn must be a non-negative safe integer`, which
+ * is what a recall used to fail with on every attempt.
+ *
+ * The replacement lands after the cancelled turn has settled, so there is no open
+ * turn to borrow. The last turn/step the session already recorded is the honest
+ * pair; 0 is the floor for a session that has not opened a turn yet. v4 does not
+ * tie this row to an open turn — it is a surface marker, not turn output — so a
+ * pair from the turn that just closed is correct rather than merely tolerated.
+ */
+function axisOf(session) {
+  const events = sessionEvents(session);
+  let turn;
+  let step;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    const data = event === undefined || event === null ? undefined : event.data;
+    if (data === undefined || data === null || typeof data !== 'object') continue;
+    if (turn === undefined && event.type === 'turn/start' && Number.isSafeInteger(data.turn) && data.turn >= 0) turn = data.turn;
+    if (step === undefined && (event.type === 'step/start' || event.type === 'step/end') && Number.isSafeInteger(data.step) && data.step >= 0) step = data.step;
+    if (turn !== undefined && step !== undefined) break;
+  }
+  return { turn: turn ?? 0, step: step ?? 0 };
+}
+
+/**
  * Replace the prompt and everything after it on the model surface with one empty
  * system message.
  *
@@ -138,11 +186,15 @@ function replaceTail(session, seq) {
   const shadowed = list.slice(index);
   if (shadowed.length === 0 || shadowed[shadowed.length - 1] !== endSeq) return { ok: false, code: 'no-tail' };
 
+  const axis = axisOf(session);
   let event;
   try {
     event = session.append(
       'system/message',
       {
+        // Required by format v4; a missing pair rejects the whole append.
+        turn: axis.turn,
+        step: axis.step,
         message: {
           // The id is the durable record the client reads back after a reload: it
           // encodes the cut, and the client derives the visible tail as `seq - 1`.
